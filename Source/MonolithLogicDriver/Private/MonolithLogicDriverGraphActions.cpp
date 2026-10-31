@@ -904,13 +904,15 @@ FMonolithActionResult FMonolithLogicDriverGraphActions::HandleSetNodeProperties(
 			ValueStr = Pair.Value->AsString();
 		}
 
-		if (SetPropertyByName(Node, Pair.Key, ValueStr))
+		// FJsonObject keys are UE::FSharedString from UE 5.8 on, and FString before it. Both have operator*.
+		const FString Key(*Pair.Key);
+		if (SetPropertyByName(Node, Key, ValueStr))
 		{
-			SetProps.Add(Pair.Key);
+			SetProps.Add(Key);
 		}
 		else
 		{
-			FailedProps.Add(Pair.Key);
+			FailedProps.Add(Key);
 		}
 	}
 
