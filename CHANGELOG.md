@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- **UE 5.9 deprecations.** Monolith builds on UE 5.9 without deprecation warnings. The blend space sample actions edit through `UBlendSpaceController` there, and the Control Rig read actions take a control's settings from the hierarchy's topology settings.
+- **Blend space sample edits are checked and atomic.** `add_blendspace_sample` and `edit_blendspace_sample` return an error and leave the blend space unchanged when the engine refuses the position or the animation. `edit_blendspace_sample` reported success before, also when `anim_path` did not load. Replacing a sample's animation keeps the sample's index and settings, where it deleted the sample and added a new one before.
+- **Stricter blend space edits on UE 5.9.** The engine's controller refuses a position off the grid when an axis snaps to its grid or the blend space interpolates on its grid, and a `y` other than 0 on a 1D blend space. It refuses every sample edit, a deletion too, while an axis has an empty range or no grid divisions.
 - **Project source refresh.** The first pass builds a project cache. Subsequent passes retain unchanged files, remove stale rows, parse new or edited files and repair affected references, including calls in unchanged files. Stable discovery order keeps symbol resolution consistent between refreshes.
 
 ## [0.25.0] - 2026-11-20

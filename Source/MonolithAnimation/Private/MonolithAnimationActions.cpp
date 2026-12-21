@@ -10,6 +10,9 @@
 #include "Animation/AnimationAsset.h"
 #include "Animation/BlendSpace.h"
 #include "Animation/BlendSpace1D.h"
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+#include "BlendSpaceController.h"
+#endif
 #include "Animation/AnimBlueprint.h"
 #include "Animation/AnimBlueprintGeneratedClass.h"
 #include "Animation/Skeleton.h"
@@ -97,6 +100,172 @@
 // (Chooser.Build.cs exposes this header; the module dep is added under bHasChooser.)
 #include "Chooser.h"
 #endif
+
+// ---------------------------------------------------------------------------
+// Engine version differences (file-local helpers)
+// ---------------------------------------------------------------------------
+
+namespace MonolithBlendSpaceEdit
+{
+	/** Why the engine can refuse a sample position. UE 5.9 has more rules, and writes the one that applied to the log only. */
+	static const TCHAR* const PositionRefusedHint =
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		TEXT("The position must not coincide with another sample. It must lie on a grid point when an axis snaps to its grid ")
+		TEXT("or the blend space interpolates on its grid. y must be 0 for a 1D blend space. Every axis needs a range and ")
+		TEXT("grid divisions above 0. The editor log names the rule under LogBlendSpaceController.");
+#else
+		TEXT("The position must not coincide with another sample.");
+#endif
+
+	/** The axes and samples of a blend space, kept so that a refused edit can put them back. */
+	struct FSavedState
+	{
+		explicit FSavedState(const UBlendSpace& BlendSpace)
+			: Samples(BlendSpace.GetBlendSamples())
+		{
+			for (int32 Axis = 0; Axis < UE_ARRAY_COUNT(Axes); ++Axis)
+			{
+				Axes[Axis] = BlendSpace.GetBlendParameter(Axis);
+			}
+		}
+
+		/** The engine has no public setter for these, so this writes through the const accessors. */
+		void Restore(UBlendSpace& BlendSpace) const
+		{
+			for (int32 Axis = 0; Axis < UE_ARRAY_COUNT(Axes); ++Axis)
+			{
+				const_cast<FBlendParameter&>(BlendSpace.GetBlendParameter(Axis)) = Axes[Axis];
+			}
+			const_cast<TArray<FBlendSample>&>(BlendSpace.GetBlendSamples()) = Samples;
+		}
+
+		FBlendParameter Axes[3];
+		TArray<FBlendSample> Samples;
+	};
+
+	/**
+	 * Whether the blend space can play the animation in a new sample, or in the sample ReplacedIndex.
+	 *
+	 * @param OutReason Why it cannot.
+	 */
+	static bool CanUseAnimation(const UBlendSpace& BlendSpace, const UAnimSequence& Animation, int32 ReplacedIndex, FString& OutReason)
+	{
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		FText Reason;
+		const bool bCanUse = UBlendSpaceController::CanAddAnimation(BlendSpace, &Animation, Reason, ReplacedIndex);
+		OutReason = Reason.ToString();
+		return bCanUse;
+#else
+		if (!BlendSpace.IsAnimationCompatibleWithSkeleton(&Animation))
+		{
+			OutReason = TEXT("Animation is incompatible with the skeleton");
+			return false;
+		}
+		if (!BlendSpace.IsAnimationCompatible(&Animation))
+		{
+			OutReason = TEXT("The additive type of the animation does not fit this blend space");
+			return false;
+		}
+		bool bAnyOther = false;
+		bool bMatchesOther = false;
+		const TArray<FBlendSample>& Samples = BlendSpace.GetBlendSamples();
+		for (int32 Index = 0; Index < Samples.Num(); ++Index)
+		{
+			if (Index != ReplacedIndex && Samples[Index].Animation)
+			{
+				bAnyOther = true;
+				bMatchesOther |= Samples[Index].Animation->AdditiveAnimType == Animation.AdditiveAnimType;
+			}
+		}
+		if (bAnyOther && !bMatchesOther)
+		{
+			OutReason = TEXT("The additive type of the animation differs from the existing samples");
+			return false;
+		}
+		return true;
+#endif
+	}
+
+	/**
+	 * Adds a sample and widens the axis ranges when the position lies outside them.
+	 *
+	 * @return The new sample's index, or INDEX_NONE if the engine refused it. The blend space is then unchanged.
+	 */
+	static int32 AddSample(UBlendSpace& BlendSpace, UAnimSequence* Animation, const FVector& Position)
+	{
+		const FSavedState Saved(BlendSpace);
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		// The controller refuses a position outside the ranges, where UBlendSpace::AddSample widened them.
+		BlendSpace.ExpandRangeForSample(Position);
+		UBlendSpaceController* Controller = UBlendSpaceController::Get(&BlendSpace);
+		const int32 Index = Controller ? Controller->AddAnimationSample(Animation, Position) : INDEX_NONE;
+#else
+		const int32 Index = BlendSpace.AddSample(Animation, Position);
+#endif
+		if (Index == INDEX_NONE)
+		{
+			Saved.Restore(BlendSpace);
+		}
+		return Index;
+	}
+
+	/**
+	 * Moves a sample, widens the axis ranges when the position lies outside them, and gives the sample another animation
+	 * unless Animation is null. The sample keeps its index and its other settings.
+	 *
+	 * The animation is replaced first, because the engine does not move a sample whose single-frame index its animation
+	 * lacks, and UE 5.9 repairs that index when it replaces the animation.
+	 *
+	 * @return Whether the engine accepted the edit. If not, the blend space is unchanged.
+	 */
+	static bool EditSample(UBlendSpace& BlendSpace, int32 SampleIndex, const FVector& Position, UAnimSequence* Animation)
+	{
+		const FSavedState Saved(BlendSpace);
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		BlendSpace.ExpandRangeForSample(Position);
+		UBlendSpaceController* Controller = UBlendSpaceController::Get(&BlendSpace);
+		const bool bEdited = Controller
+			&& (!Animation || Controller->ReplaceSampleAnimation(SampleIndex, Animation))
+			&& Controller->MoveSample(SampleIndex, Position);
+#else
+		const bool bEdited = (!Animation || BlendSpace.ReplaceSampleAnimation(SampleIndex, Animation))
+			&& BlendSpace.EditSampleValue(SampleIndex, Position);
+#endif
+		if (!bEdited)
+		{
+			Saved.Restore(BlendSpace);
+		}
+		return bEdited;
+	}
+
+	/** Removes a sample. The last sample takes its index. Returns whether it was removed. */
+	static bool RemoveSample(UBlendSpace& BlendSpace, int32 SampleIndex)
+	{
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		UBlendSpaceController* Controller = UBlendSpaceController::Get(&BlendSpace);
+		return Controller && Controller->RemoveSample(SampleIndex);
+#else
+		return BlendSpace.DeleteSample(SampleIndex);
+#endif
+	}
+}
+
+namespace MonolithControlRigRead
+{
+	/**
+	 * Returns the settings that hold a control's type, animation type and display name.
+	 *
+	 * UE 5.9 deprecates FRigControlElement::Settings and keeps these fields in the hierarchy's topology settings.
+	 */
+	static const auto& GetControlSettings(const URigHierarchy& Hierarchy, const FRigControlElement& Control)
+	{
+#if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 9
+		return Hierarchy.GetControlSettingsTopology(&Control);
+#else
+		return Control.Settings;
+#endif
+	}
+}
 
 // ---------------------------------------------------------------------------
 // AnimGraph chooser-node resolution (file-local helpers)
@@ -227,7 +396,7 @@ void FMonolithAnimationActions::RegisterActions(FMonolithToolRegistry& Registry)
 			.RequiredAssetPath(TEXT("asset_path"), TEXT("BlendSpace asset path"))
 			.RequiredAssetPath(TEXT("anim_path"), TEXT("Animation sequence asset path"))
 			.Required(TEXT("x"), TEXT("number"), TEXT("X axis value"))
-			.Required(TEXT("y"), TEXT("number"), TEXT("Y axis value"))
+			.Required(TEXT("y"), TEXT("number"), TEXT("Y axis value, 0 for a 1D blend space"))
 			.Build());
 	Registry.RegisterAction(TEXT("animation"), TEXT("edit_blendspace_sample"),
 		TEXT("Edit a blend space sample position and optionally its animation"),
@@ -236,7 +405,7 @@ void FMonolithAnimationActions::RegisterActions(FMonolithToolRegistry& Registry)
 			.RequiredAssetPath(TEXT("asset_path"), TEXT("BlendSpace asset path"))
 			.Required(TEXT("sample_index"), TEXT("integer"), TEXT("Index of the sample to edit"))
 			.Required(TEXT("x"), TEXT("number"), TEXT("New X axis value"))
-			.Required(TEXT("y"), TEXT("number"), TEXT("New Y axis value"))
+			.Required(TEXT("y"), TEXT("number"), TEXT("New Y axis value, 0 for a 1D blend space"))
 			.OptionalAssetPath(TEXT("anim_path"), TEXT("New animation sequence asset path"))
 			.Build());
 	Registry.RegisterAction(TEXT("animation"), TEXT("delete_blendspace_sample"),
@@ -1470,17 +1639,22 @@ FMonolithActionResult FMonolithAnimationActions::HandleAddBlendSpaceSample(const
 			*BSSkeleton->GetName(), *AnimSkeleton->GetName()));
 	}
 
+	FString Reason;
+	if (!MonolithBlendSpaceEdit::CanUseAnimation(*BS, *Anim, INDEX_NONE, Reason))
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Cannot add %s: %s"), *AnimPath, *Reason));
+
 	GEditor->BeginTransaction(FText::FromString(TEXT("Add BlendSpace Sample")));
 	BS->Modify();
 	FVector SampleValue(X, Y, 0.0f);
-	int32 Index = BS->AddSample(Anim, SampleValue);
+	int32 Index = MonolithBlendSpaceEdit::AddSample(*BS, Anim, SampleValue);
 	BS->ValidateSampleData();   // clamp/validate sample positions
 	BS->ResampleData();         // rebuild FBlendSpaceData triangulation — REQUIRED for runtime
 	GEditor->EndTransaction();
 	BS->MarkPackageDirty();     // outside the transaction — dirty is not transactional state
 
 	if (Index == INDEX_NONE)
-		return FMonolithActionResult::Error(TEXT("Failed to add sample"));
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to add sample at (%g, %g). %s"),
+			X, Y, MonolithBlendSpaceEdit::PositionRefusedHint));
 
 	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetNumberField(TEXT("index"), Index);
@@ -1506,26 +1680,31 @@ FMonolithActionResult FMonolithAnimationActions::HandleEditBlendSpaceSample(cons
 	if (!BS->IsValidBlendSampleIndex(SampleIndex))
 		return FMonolithActionResult::Error(FString::Printf(TEXT("Invalid sample index: %d"), SampleIndex));
 
+	UAnimSequence* Anim = nullptr;
+	if (!AnimPath.IsEmpty())
+	{
+		Anim = FMonolithAssetUtils::LoadAssetByPath<UAnimSequence>(AnimPath);
+		if (!Anim) return FMonolithActionResult::Error(FString::Printf(TEXT("AnimSequence not found: %s"), *AnimPath));
+
+		FString Reason;
+		if (!MonolithBlendSpaceEdit::CanUseAnimation(*BS, *Anim, SampleIndex, Reason))
+			return FMonolithActionResult::Error(FString::Printf(TEXT("Cannot use %s in sample %d: %s"), *AnimPath, SampleIndex, *Reason));
+	}
+
 	GEditor->BeginTransaction(FText::FromString(TEXT("Edit BlendSpace Sample")));
 	BS->Modify();
 
 	FVector NewValue(X, Y, 0.0f);
-	BS->EditSampleValue(SampleIndex, NewValue);
-
-	if (!AnimPath.IsEmpty())
-	{
-		UAnimSequence* Anim = FMonolithAssetUtils::LoadAssetByPath<UAnimSequence>(AnimPath);
-		if (Anim)
-		{
-			BS->DeleteSample(SampleIndex);
-			BS->AddSample(Anim, NewValue);
-		}
-	}
+	const bool bEdited = MonolithBlendSpaceEdit::EditSample(*BS, SampleIndex, NewValue, Anim);
 
 	BS->ValidateSampleData();   // clamp/validate sample positions
 	BS->ResampleData();         // rebuild FBlendSpaceData triangulation — REQUIRED for runtime
 	GEditor->EndTransaction();
 	BS->MarkPackageDirty();     // outside the transaction — dirty is not transactional state
+
+	if (!bEdited)
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to move sample %d to (%g, %g). %s"),
+			SampleIndex, X, Y, MonolithBlendSpaceEdit::PositionRefusedHint));
 
 	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetNumberField(TEXT("index"), SampleIndex);
@@ -1549,14 +1728,14 @@ FMonolithActionResult FMonolithAnimationActions::HandleDeleteBlendSpaceSample(co
 
 	GEditor->BeginTransaction(FText::FromString(TEXT("Delete BlendSpace Sample")));
 	BS->Modify();
-	bool bSuccess = BS->DeleteSample(SampleIndex);
+	bool bSuccess = MonolithBlendSpaceEdit::RemoveSample(*BS, SampleIndex);
 	BS->ValidateSampleData();   // clamp/validate sample positions
 	BS->ResampleData();         // rebuild FBlendSpaceData triangulation — REQUIRED for runtime
 	GEditor->EndTransaction();
 	BS->MarkPackageDirty();     // outside the transaction — dirty is not transactional state
 
 	if (!bSuccess)
-		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to delete sample at index %d"), SampleIndex));
+		return FMonolithActionResult::Error(FString::Printf(TEXT("Failed to delete sample at index %d. UE 5.9 refuses this while an axis has an empty range or no grid divisions."), SampleIndex));
 
 	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
 	Root->SetNumberField(TEXT("deleted_index"), SampleIndex);
@@ -5220,10 +5399,11 @@ FMonolithActionResult FMonolithAnimationActions::HandleGetControlRigInfo(const T
 			FRigControlElement* CE = H->Find<FRigControlElement>(Key);
 			if (CE)
 			{
-				FString ControlTypeStr = StaticEnum<ERigControlType>()->GetNameStringByValue(static_cast<int64>(CE->Settings.ControlType));
+				const auto& Settings = MonolithControlRigRead::GetControlSettings(*H, *CE);
+				FString ControlTypeStr = StaticEnum<ERigControlType>()->GetNameStringByValue(static_cast<int64>(Settings.ControlType));
 				ElemObj->SetStringField(TEXT("control_type"), ControlTypeStr);
-				ElemObj->SetBoolField(TEXT("animatable"), CE->Settings.IsAnimatable());
-				ElemObj->SetStringField(TEXT("display_name"), CE->Settings.DisplayName.IsNone() ? Key.Name.ToString() : CE->Settings.DisplayName.ToString());
+				ElemObj->SetBoolField(TEXT("animatable"), Settings.IsAnimatable());
+				ElemObj->SetStringField(TEXT("display_name"), Settings.DisplayName.IsNone() ? Key.Name.ToString() : Settings.DisplayName.ToString());
 			}
 		}
 
@@ -5264,18 +5444,21 @@ FMonolithActionResult FMonolithAnimationActions::HandleGetControlRigVariables(co
 			if (Key.Type != ERigElementType::Control) continue;
 
 			FRigControlElement* CE = H->Find<FRigControlElement>(Key);
-			if (!CE || !CE->Settings.IsAnimatable()) continue;
+			if (!CE) continue;
+
+			const auto& Settings = MonolithControlRigRead::GetControlSettings(*H, *CE);
+			if (!Settings.IsAnimatable()) continue;
 
 			TSharedPtr<FJsonObject> CtrlObj = MakeShared<FJsonObject>();
 			CtrlObj->SetStringField(TEXT("name"), Key.Name.ToString());
 
-			FString ControlTypeStr = StaticEnum<ERigControlType>()->GetNameStringByValue(static_cast<int64>(CE->Settings.ControlType));
+			FString ControlTypeStr = StaticEnum<ERigControlType>()->GetNameStringByValue(static_cast<int64>(Settings.ControlType));
 			CtrlObj->SetStringField(TEXT("control_type"), ControlTypeStr);
 
-			FString AnimTypeStr = StaticEnum<ERigControlAnimationType>()->GetNameStringByValue(static_cast<int64>(CE->Settings.AnimationType));
+			FString AnimTypeStr = StaticEnum<ERigControlAnimationType>()->GetNameStringByValue(static_cast<int64>(Settings.AnimationType));
 			CtrlObj->SetStringField(TEXT("animation_type"), AnimTypeStr);
 
-			CtrlObj->SetStringField(TEXT("display_name"), CE->Settings.DisplayName.IsNone() ? Key.Name.ToString() : CE->Settings.DisplayName.ToString());
+			CtrlObj->SetStringField(TEXT("display_name"), Settings.DisplayName.IsNone() ? Key.Name.ToString() : Settings.DisplayName.ToString());
 
 			FRigElementKey ParentKey = H->GetFirstParent(Key);
 			CtrlObj->SetStringField(TEXT("parent"), ParentKey.IsValid() ? ParentKey.Name.ToString() : TEXT(""));

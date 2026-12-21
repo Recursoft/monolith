@@ -1240,7 +1240,9 @@ FMonolithActionResult FMonolithPoseSearchActions::HandleSetDatabaseSearchMode(co
 	}
 	if (Params->HasField(TEXT("continuing_interaction_cost_bias")))
 	{
+		PRAGMA_DISABLE_EXPERIMENTAL_WARNINGS // UE 5.9 marks the property as experimental
 		Database->ContinuingInteractionCostBias = static_cast<float>(Params->GetNumberField(TEXT("continuing_interaction_cost_bias")));
+		PRAGMA_ENABLE_EXPERIMENTAL_WARNINGS
 	}
 
 	GEditor->EndTransaction();
@@ -1268,7 +1270,9 @@ FMonolithActionResult FMonolithPoseSearchActions::HandleSetDatabaseSearchMode(co
 	Root->SetNumberField(TEXT("continuing_pose_cost_bias"), Database->ContinuingPoseCostBias);
 	Root->SetNumberField(TEXT("base_cost_bias"), Database->BaseCostBias);
 	Root->SetNumberField(TEXT("looping_cost_bias"), Database->LoopingCostBias);
+	PRAGMA_DISABLE_EXPERIMENTAL_WARNINGS
 	Root->SetNumberField(TEXT("continuing_interaction_cost_bias"), Database->ContinuingInteractionCostBias);
+	PRAGMA_ENABLE_EXPERIMENTAL_WARNINGS
 
 	return FMonolithActionResult::Success(Root);
 }

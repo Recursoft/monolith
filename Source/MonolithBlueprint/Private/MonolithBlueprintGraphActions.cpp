@@ -2221,7 +2221,8 @@ FMonolithActionResult FMonolithBlueprintGraphActions::HandleRemoveEventDispatche
 	FBlueprintEditorUtils::RemoveMemberVariable(BP, SigGraph->GetFName());
 	FBlueprintEditorUtils::RemoveGraph(BP, SigGraph, EGraphRemoveFlags::Recompile);
 
-	for (TObjectIterator<UK2Node_CreateDelegate> It(RF_ClassDefaultObject, /*bIncludeDerivedClasses*/ true, /*InternalExcludeFlags*/ EInternalObjectFlags::Garbage); It; ++It)
+	// The default arguments skip class default objects and include derived classes. IsValid skips garbage objects.
+	for (TObjectIterator<UK2Node_CreateDelegate> It; It; ++It)
 	{
 		if (IsValid(*It) && IsValid(It->GetGraph()))
 		{
